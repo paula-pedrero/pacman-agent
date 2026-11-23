@@ -149,7 +149,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
         
         #Rememeber different border entrace to use, when the usual route is guarded by an enemy ghost
         self.alternative_target = None
-
+        
         #Get the walls of the map and find its middle column
         walls = game_state.get_walls()
         middle= walls.width // 2
@@ -192,7 +192,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
             and not enemy.is_pacman # Only consider ghosts, not enemy Pacman agents
             and enemy.scared_timer == 0  # Ignore scared ghosts
         ]
-
+        
         # Consider a new entrance only if we are home and a ghost is close
         if (not my_state.is_pacman # We are on our side of the map
                 and self.alternative_target is None # We are not already following another entrance
@@ -261,7 +261,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
             enemy for enemy in enemies
             if enemy.get_position() is not None
             and not enemy.is_pacman
-            and enemy.scared_timer == 0
+            and enemy.scared_timer <= 2
         ]
         #Find the distance to the closest dangerous enemy
         if len(dangerous_enemies) > 0:
@@ -290,7 +290,56 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
     def get_weights(self, game_state, action):
         #Get the number of food pellets we are currently carrying
         my_state = game_state.get_agent_state(self.index)
+        my_pos = my_state.get_position()
         carrying = my_state.num_carrying
+        
+        food_list = self.get_food(game_state).as_list()  # Get all remaining enemy food positions.
+        nearest_food = float('inf')  # Default distance when no food remains.
+        
+        if food_list:  # Check whether there is still food to collect.
+            nearest_food = min(
+            self.get_maze_distance(my_pos, food)  # Calculate the maze distance to each food.
+            for food in food_list  # Examine every remaining food position.
+            )
+            
+        enemies = [
+            game_state.get_agent_state(i)  # Get the current state of an opponent.
+            for i in self.get_opponents(game_state)  # Examine both enemy agents.
+        ]
+        
+        visible_ghosts = [
+            enemy  # Keep the enemy's state to access its scared timer.
+            for enemy in enemies  # Examine every opponent.
+            if enemy.get_position() is not None  # Only consider visible opponents.
+            and not enemy.is_pacman  # Only consider ghosts, not Pacman agents.
+        ]
+        
+        scared_ghosts = [
+            enemy  # Keep this scared ghost's state.
+            for enemy in visible_ghosts  # Examine every visible ghost.
+            if enemy.scared_timer > 0  # Select ghosts that are currently scared.
+        ]
+        
+        dangerous_ghosts = [
+            enemy  # Keep this dangerous ghost's state.
+            for enemy in visible_ghosts  # Examine every visible ghost.
+            if enemy.scared_timer <= 2  # Select ghosts that can capture us.
+        ]
+        
+        #Allow extra food collection during a sufficiently long scared period.
+        scared_opportunity = (
+            bool(scared_ghosts)  # At least one visible ghost must be scared.
+            and not dangerous_ghosts  # No visible ghost can currently capture us.
+            and min(enemy.scared_timer for enemy in scared_ghosts) >= 8  # Require at least 8 scared turns.
+        )
+        
+        # Decide whether collecting more food is worth delaying the return.
+        collect_extra = (
+            carrying < 5 and nearest_food <= 2  # Normally collect up to 5 if food is very close.
+        )
+        
+        if scared_opportunity and carrying < 7 and nearest_food <= 3:
+            collect_extra = True  # Allow up to 7 while ghosts are scared.
         
         if self.alternative_target is not None and carrying < 3: # Prefer the alternative entrance only when carrying fewer than 3
             return {
@@ -303,7 +352,7 @@ class OffensiveReflexAgent(ReflexCaptureAgent):
             }
 
         #If we are carrying at least 3 pellets, prioritize returning home
-        if carrying >= 3:
+        if carrying >= 3  and not collect_extra:
             return {
                 'successor_score': 0,
                 'distance_to_food' : 0, #food no longer a priority
@@ -336,6 +385,9 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
 
         # No food has been stolen yet
         self.investigation_target = None
+        
+        # No invader has been observed yet
+        self.last_seen_invader = None
         
         #No previus position is remembered
         self.previous_position = None
@@ -405,34 +457,62 @@ class DefensiveReflexAgent(ReflexCaptureAgent):
             if enemy.is_pacman # An opponent is an invader
             and enemy.get_position() is not None # Only chase invaders whose position is known
         ]
+        
+        # Remember the nearest visible invader.
+        if invaders:  # Check if any invading Pacman is currently visible.
+            closest_invader = min(
+                invaders,  # Compare all visible invaders.
+                key=lambda enemy: self.get_maze_distance(
+                    my_pos, enemy.get_position()
+                )  # Measure the real path distance to each invader.
+            )
+            self.last_seen_invader = closest_invader.get_position()  # Save its last visible position.
+
+        # Forget an old position once we reach it without seeing an invader.
+        elif self.last_seen_invader == my_pos:  # Check if we reached the remembered location.
+            self.last_seen_invader = None  # Stop searching there and resume other objectives.
 
         # Pick a target in priority order: visible invader, missing food, patrol
         if invaders:
-            target = min( # Choose the closest visible invader
-                [enemy.get_position() for enemy in invaders], # Collect the positions of visible invaders
-                key=lambda pos: self.get_maze_distance(my_pos, pos) # Compare their maze distances from us
-            )
+            target = self.last_seen_invader  # Move towards the nearest visible invader.
 
         elif self.investigation_target is not None: # No invader is visible, but a theft left a clue
             target = self.investigation_target # Head toward the last selected missing-food square
+        
+        elif self.last_seen_invader is not None:  # Third priority: search for a lost invader.
+            target = self.last_seen_invader  # Go to the last position where we saw it.
 
         else:
             if my_pos == self.patrol_target and len(self.border_positions) > 1: # Change goal after reaching it if another border entrance exists
                 self.patrol_target = max(self.border_positions, key=lambda pos: self.get_maze_distance(my_pos, pos) ) # Choose the farthest border entrance
             target = self.patrol_target
 
-        is_patrolling = (not invaders) and (self.investigation_target is None) # True only while neither chasing nor investigating.
+        is_patrolling = (
+            not invaders  # No visible invaders are being chased.
+            and self.investigation_target is None  # No stolen food is being investigated.
+            and self.last_seen_invader is None  # No last-seen enemy position is being investigated.
+        )
         
         # 4. Evaluate possible actions
         values = [] # Keep one final score for each action in 'actions'
 
         for action in actions: # Evaluate every possible action
-            # Keep the original evaluation function
-            value = self.evaluate(game_state, action)
+            
+            # Evaluate each action depending on the current defensive objective.
+            successor = self.get_successor(game_state, action)  # Simulate the action.
+            next_state = successor.get_agent_state(self.index)  # Get our next agent state.
+            next_pos = next_state.get_position()  # Get our position after moving.
 
-            successor = self.get_successor(game_state, action) # Simulate the game state after this action
-            next_state = successor.get_agent_state(self.index) # Get our defender's simulated state
-            next_pos = next_state.get_position() # Get the square reached by that simulated move
+            if invaders:  # If an enemy Pacman is visible, prioritize chasing it.
+                distance = self.get_maze_distance(next_pos, target)  # Calculate distance to the invader.
+                value = -10 * distance  # Prefer actions that reduce this distance.
+
+                if action == Directions.STOP:  # Check whether the action is to stay still.
+                    value -= 100  # Strongly discourage stopping during a chase.
+
+            else:  # If no invader is visible, use the original evaluation.
+                value = self.evaluate(game_state, action)
+
             
             if is_patrolling and self.previous_position is not None: # Apply this rule only in patrol mode and when a previous position exists
                 if next_pos == self.previous_position: # Avoid repeating a loop between two positions
